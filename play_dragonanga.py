@@ -959,9 +959,15 @@ def number_line(sans, stm, fullmove):
 # colour alone then marks the move); colour is '#RRGGBB'.
 MoveTag = collections.namedtuple("MoveTag", "name colour")
 MAX_TAG_NAME = 16
-TAG_COLOURS = [("Teal", "#1BACA6"), ("Blue", "#4A90D9"), ("Green", "#7FB93B"), ("Yellow", "#F2C230"),
-               ("Orange", "#F08C2E"), ("Red", "#D64541"), ("Purple", "#8E5BC6"), ("Pink", "#E26CA5")]
-DEFAULT_TAG_COLOUR = TAG_COLOURS[0][1]
+# The preset colours of the Tag Move window, four to a row in the order they sit there:
+# (colour name, '#RRGGBB', the tag name that clicking the colour fills in).
+TAG_PRESETS = [("Teal", "#1BACA6", "Brilliant!!"), ("Blue", "#4A90D9", "Great!"),
+               ("Green", "#7FB93B", "Best Move"), ("Pale Green", "#A4B492", "OK"),
+               ("Yellow", "#F2C230", "Inaccuracy"), ("Orange", "#F08C2E", "Mistake?"),
+               ("Pale Red", "#E77658", "Miss"), ("Red", "#D64541", "Blunder??"),
+               ("Pale Yellow", "#C6BE8D", "Slow"), ("Purple", "#8E5BC6", "Precise!"),
+               ("Pink", "#E26CA5", "Interesting"), ("Brown", "#D5A47D", "Theory")]
+DEFAULT_TAG_COLOUR = next(hex_colour for name, hex_colour, _label in TAG_PRESETS if name == "Orange")
 
 
 def clean_tag_name(text):
@@ -4615,27 +4621,30 @@ class MoveTagDialog(Gtk.Dialog):
         swatches.set_column_spacing(6)
         swatches.set_row_spacing(6)
         self.swatches = {}                           # preset hex -> its drawing area
-        for i, (name, hex_colour) in enumerate(TAG_COLOURS):
+        for i, (name, hex_colour, label) in enumerate(TAG_PRESETS):
             button = Gtk.Button()
             area = Gtk.DrawingArea()
             area.set_size_request(26, 22)
             area.connect("draw", lambda w, cr, h=hex_colour: self.on_draw_swatch(w, cr, h))
             button.add(area)
             button.set_tooltip_text(name)
-            button.connect("clicked", lambda _b, h=hex_colour: self.set_colour(h))
+            button.connect("clicked", lambda _b, h=hex_colour, t=label: self.use_preset(h, t))
             swatches.attach(button, i % 4, i // 4, 1, 1)
             self.swatches[hex_colour] = area
-        other = Gtk.Button(label="Other...")
-        other.set_tooltip_text("Choose any colour")
-        other.connect("clicked", lambda _b: self.pick_other())
-        swatches.attach(other, 0, 2, 4, 1)
         fields.attach(swatches, 1, 1, 1, 1)
 
+        # the picture of the tag, with the button for any other colour tucked under it
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        right.set_valign(Gtk.Align.START)
+        main.pack_start(right, False, False, 0)
         self.preview = Gtk.DrawingArea()
         self.preview.set_size_request(self.PREVIEW, self.PREVIEW)
-        self.preview.set_valign(Gtk.Align.START)
         self.preview.connect("draw", self.on_draw_preview)
-        main.pack_start(self.preview, False, False, 0)
+        right.pack_start(self.preview, False, False, 0)
+        custom = Gtk.Button(label="Custom")
+        custom.set_tooltip_text("Choose any colour")
+        custom.connect("clicked", lambda _b: self.pick_custom())
+        right.pack_start(custom, False, False, 0)
 
     # ----- what has been entered ------------------------------------------------------------------------
     def tag(self):
@@ -4650,8 +4659,15 @@ class MoveTagDialog(Gtk.Dialog):
         for area in self.swatches.values():
             area.queue_draw()
 
-    def pick_other(self):
-        """The full colour picker; the preview follows it, and Cancel there puts the old colour back."""
+    def use_preset(self, hex_colour, label):
+        """A preset swatch was clicked: take its colour and put its name in the name box (the name can still
+        be changed by hand afterwards)."""
+        self.set_colour(hex_colour)
+        self.name_entry.set_text(label)
+
+    def pick_custom(self):
+        """The full colour picker; the preview follows it, and Cancel there puts the old colour back.  Only the
+        colour changes: whatever is in the name box stays."""
         old = self.colour_hex
         picker = ColourPickerDialog(self, "Tag color", old, on_change=self.set_colour)
         self.set_colour(picker.choose() or old)
