@@ -122,6 +122,7 @@ MODES = {
 
 SIDE_WIDTH = 250   # width of the move list panel in pixels
 MAX_INDENT = 8     # deepest variation level that is indented further
+DRAG_START_PIXELS = 5   # with the button held, the pointer must move this far before a piece is picked up
 DEFAULT_LINES = 3  # engine lines calculated / shown to start with
 MAX_LINES = 5      # most lines the Lines box can show
 DEFAULT_THREADS = 2
@@ -452,31 +453,58 @@ def scheme_hexes(scheme, custom_light=None, custom_dark=None):
     return entry[1], entry[2]
 
 
-def board_colours(scheme, custom_light=None, custom_dark=None, high_contrast=False):
+HIGHLIGHT_DEFAULT_HEX = "#FFFF33"       # the Custom board's highlight until a colour is chosen
+HIGHLIGHT_MARK_ALPHA = 0.50             # a chosen highlight colour is laid over the square this strongly
+HIGHLIGHT_SELECT_ALPHA = 0.70           # ... and a little stronger on the square you have selected
+MARKER_ALPHA = 0.55                     # a chosen marker colour (the legal-move dots and X)
+
+
+def black_or_white(square):
+    """Pure black or pure white, whichever reads better on this colour (r, g, b as 0..1)."""
+    black, white = (0.0, 0.0, 0.0), (1.0, 1.0, 1.0)
+    return black if contrast_ratio(square, black) >= contrast_ratio(square, white) else white
+
+
+def default_marker_hex(dark_hex):
+    """The colour of the Custom board's dots until one is chosen: black on a light-ish board, white on a dark one."""
+    return "#000000" if relative_luminance(hex_to_unit(dark_hex)) > 0.2 else "#FFFFFF"
+
+
+def board_colours(scheme, custom_light=None, custom_dark=None, high_contrast=False,
+                  custom_highlight=None, custom_marker=None):
     """Everything draw_board needs to know about colour (r, g, b as 0..1, alphas where see-through):
     the two squares, the mark on the last move, the selected square, the legal-move dots and the
     coordinate letters.  The marks are drawn over the square, so they work on any colours.
-    high_contrast=True writes every coordinate in black or white, whichever reads better on its square."""
+    Coordinates take the colour of the opposite squares (light squares carry the dark squares' colour and
+    the other way round); if the two are exactly the same colour that would be invisible, so they are
+    black or white instead.  high_contrast=True always writes them in black or white, whichever reads
+    better on their square.
+    custom_highlight / custom_marker ('#RRGGBB' or None = the default look) only count for the Custom board:
+    the highlight is the wash on the last move and on the selected square, the marker is the dots and X."""
     light_hex, dark_hex = scheme_hexes(scheme, custom_light, custom_dark)
     light, dark = hex_to_unit(light_hex), hex_to_unit(dark_hex)
 
-    def letters(square, other):          # the other square's colour, unless that is too faint to read
-        if high_contrast:                # forced: pure black or white, the one with more contrast
-            black, white = (0.0, 0.0, 0.0), (1.0, 1.0, 1.0)
-            return black if contrast_ratio(square, black) >= contrast_ratio(square, white) else white
-        if contrast_ratio(square, other) >= 1.20:
-            return other
-        return (0.12, 0.12, 0.12) if max(relative_luminance(square), relative_luminance(other)) > 0.12 else (0.94, 0.94, 0.94)
+    def letters(square, other):
+        if high_contrast or square == other:
+            return black_or_white(square)
+        return other
 
+    select = (0.98, 0.82, 0.10, 0.70)
     if scheme in ("classic", "blue"):    # the Lichess look: a green-yellow wash, green dots
         mark = (155 / 255.0, 199 / 255.0, 0.0, 0.41)
         dot = (0.15, 0.65, 0.25, 0.75)
     else:                                # the chess.com look: a yellow wash, grey dots
         mark = (1.0, 1.0, 0.2, 0.5)
         dot = (0.0, 0.0, 0.0, 0.30) if relative_luminance(dark) > 0.2 else (1.0, 1.0, 1.0, 0.40)
+        if scheme == CUSTOM:
+            if parse_hex_colour(custom_highlight):
+                wash = hex_to_unit(custom_highlight)
+                mark, select = wash + (HIGHLIGHT_MARK_ALPHA,), wash + (HIGHLIGHT_SELECT_ALPHA,)
+            if parse_hex_colour(custom_marker):
+                dot = hex_to_unit(custom_marker) + (MARKER_ALPHA,)
     return {
         "light": light, "dark": dark,
-        "mark": mark, "select": (0.98, 0.82, 0.10, 0.70), "dot": dot,
+        "mark": mark, "select": select, "dot": dot,
         "letters_on_light": letters(light, dark), "letters_on_dark": letters(dark, light),
     }
 
@@ -591,6 +619,8 @@ SETTINGS_DEFAULTS = {
     "board_scheme": DEFAULT_BOARD_SCHEME,
     "custom_light": None,       # '#RRGGBB' of the Custom board, None = not chosen yet
     "custom_dark": None,
+    "custom_highlight": None,   # the Custom board's highlight (last move, selected square) / marker (dots, X)
+    "custom_marker": None,      # colours: '#RRGGBB', None = the default look
     "lines_position": DEFAULT_LINES_POSITION,
     "theme": DEFAULT_THEME,
     "high_contrast_coords": False,   # coordinates forced to black / white
@@ -647,7 +677,7 @@ def sanitize_settings(raw):
         value = raw.get(key)
         if isinstance(value, str) and value in allowed:     # (a list or number in the file must not crash this)
             out[key] = value
-    for key in ("custom_light", "custom_dark"):
+    for key in ("custom_light", "custom_dark", "custom_highlight", "custom_marker"):
         rgb = parse_hex_colour(raw.get(key))
         out[key] = to_hex(rgb) if rgb else None
     for key in ("board_align_x", "board_align_y"):
@@ -924,6 +954,23 @@ def number_line(sans, stm, fullmove):
     return " ".join(parts)
 
 
+# ----- move tags --------------------------------------------------------------------------------------
+# A move tag: a coloured label you put on a move ("Brilliant!!", "Blunder" ...).  name may be empty (the
+# colour alone then marks the move); colour is '#RRGGBB'.
+MoveTag = collections.namedtuple("MoveTag", "name colour")
+MAX_TAG_NAME = 16
+TAG_COLOURS = [("Teal", "#1BACA6"), ("Blue", "#4A90D9"), ("Green", "#7FB93B"), ("Yellow", "#F2C230"),
+               ("Orange", "#F08C2E"), ("Red", "#D64541"), ("Purple", "#8E5BC6"), ("Pink", "#E26CA5")]
+DEFAULT_TAG_COLOUR = TAG_COLOURS[0][1]
+
+
+def clean_tag_name(text):
+    """What a tag name may be: one line of text without control characters, single spaces, at most
+    MAX_TAG_NAME characters."""
+    text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text if isinstance(text, str) else "")
+    return " ".join(text.split())[:MAX_TAG_NAME].rstrip()
+
+
 # ---------------------------------------------------------------------------
 # Game tree: the move list with variations
 #
@@ -934,7 +981,7 @@ def number_line(sans, stm, fullmove):
 # in the list as a variation as soon as you play something else).
 # ---------------------------------------------------------------------------
 class Node:
-    __slots__ = ("id", "move", "san", "fen", "parent", "children", "ply", "redo")
+    __slots__ = ("id", "move", "san", "fen", "parent", "children", "ply", "redo", "tag")
 
     def __init__(self, node_id, move, san, fen, parent):
         self.id = node_id          # unique number, used by the move list to find the node again
@@ -945,6 +992,7 @@ class Node:
         self.children = []
         self.ply = parent.ply + 1 if parent else 0
         self.redo = None           # the child Redo should follow (the one visited last)
+        self.tag = None            # a MoveTag, or None
 
     def child_for(self, move):
         for child in self.children:
@@ -1241,8 +1289,66 @@ def pgn_movetext(tree):
     return line(tree.root.children[0]) if tree.root.children else []
 
 
+# Move tags are kept in the PGN on lines of their own after the moves, one line per tagged move:
+#     %Dragonanga-Tag {"moves": "a2a3 a7a6", "name": "Brilliant!!", "color": "#1BACA6"}
+# "moves" is the way to the tagged move (UCI moves from the start), so it also finds moves inside variations.
+# A line that starts with % is a comment line in the PGN standard: other programs skip it, and the game
+# can still be copied into them as it is.
+TAG_LINE = "%Dragonanga-Tag "
+
+
+def move_tag_lines(tree):
+    """The %Dragonanga-Tag lines for every tagged move of the tree, in the order of the move text."""
+    lines, stack = [], [tree.root]
+    while stack:
+        node = stack.pop()
+        if node.tag is not None and node.parent is not None:
+            lines.append(TAG_LINE + json.dumps(
+                {"moves": " ".join(tree.moves(node)), "name": node.tag.name, "color": node.tag.colour},
+                ensure_ascii=True))
+        stack.extend(reversed(node.children))
+    return lines
+
+
+def read_move_tags(text):
+    """The tags in a PGN text (first game only) -> [(moves, MoveTag)].  Lines that are damaged or do not
+    make sense are skipped: a tag can never stop a game from opening."""
+    found, in_body = [], False
+    for raw in text.replace("\ufeff", "").splitlines():
+        line = raw.strip()
+        if line.startswith("%"):
+            if line.startswith(TAG_LINE.strip()):
+                try:
+                    data = json.loads(line[len(TAG_LINE.strip()):])
+                    moves, name, rgb = data["moves"], data["name"], parse_hex_colour(data["color"])
+                    if isinstance(moves, str) and isinstance(name, str) and rgb and moves.split():
+                        found.append((moves, MoveTag(clean_tag_name(name), to_hex(rgb))))
+                except (ValueError, KeyError, TypeError):
+                    pass
+        elif PGN_TAG.match(raw):
+            if in_body:
+                break                                # the tags of the next game
+        elif line:
+            in_body = True
+    return found
+
+
+def apply_move_tags(tree, text):
+    """Put the tags of a PGN text on the moves of `tree` (the tags of moves that are not there are dropped)."""
+    for moves, tag in read_move_tags(text):
+        node = tree.root
+        for move in moves.split():
+            node = node.child_for(move)
+            if node is None:
+                break
+        else:
+            if node is not tree.root:
+                node.tag = tag
+
+
 def tree_to_pgn(tree, result="*", date=None):
-    """The whole game as PGN text.  Piece letters are the designer letters (S G E H D Q K F M)."""
+    """The whole game as PGN text.  Piece letters are the designer letters (S G E H D Q K F M).
+    Move tags follow the moves on %Dragonanga-Tag lines (see above)."""
     tags = [
         ("Event", "Dragonanga Engine Tester game"), ("Site", "?"),
         ("Date", date or datetime.date.today().strftime("%Y.%m.%d")), ("Round", "-"),
@@ -1260,6 +1366,7 @@ def tree_to_pgn(tree, result="*", date=None):
         else:
             row = f"{row} {token}" if row else token
     out.append(row)
+    out.extend(move_tag_lines(tree))
     return "\n".join(out) + "\n"
 
 
@@ -1328,6 +1435,7 @@ def pgn_to_tree(text, converter, allow_empty=False):
         raise ValueError("A variation '(' is never closed.")
     if not played and not (allow_empty and start_fen):
         raise ValueError("No moves found in the PGN.")
+    apply_move_tags(tree, text)
     return tree
 
 
@@ -1415,6 +1523,88 @@ def draw_target_mark(cr, sq, cx, cy, rgba, capture):
     cr.move_to(cx - arm, cy + arm)
     cr.line_to(cx + arm, cy - arm)
     cr.stroke()
+
+
+TAG_WASH_ALPHA = 0.60      # a tagged move's two squares are washed with the tag colour this strongly
+TAG_TEXT_FLIP = 0.45       # tag colours brighter than this get dark lettering, the rest white
+
+
+def tag_wash(colour_hex):
+    """The see-through colour (r, g, b, alpha) laid over the two squares of a tagged move."""
+    return hex_to_unit(colour_hex) + (TAG_WASH_ALPHA,)
+
+
+def draw_move_tag(cr, sq, x, y, name, colour_hex):
+    """The label of a tagged move, in the top right corner of the square whose top-left corner is (x, y):
+    a pill in the tag colour with a little gloss, a white edge with a dark rim outside it, and a soft
+    shadow, so it stands out on any board colour.  It stays inside the square: a long name is set
+    smaller and, if that is not enough, cut short with an ellipsis."""
+    if not name:
+        return
+    base = hex_to_unit(colour_hex)
+    inset = max(2.0, sq * 0.045)
+    pad_x, pad_y = max(3.0, sq * 0.055), max(1.5, sq * 0.03)
+    room = sq - 2 * inset - 2 * pad_x
+    cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+
+    def width(text, size):
+        cr.set_font_size(size)
+        return cr.text_extents(text).x_advance
+
+    size = max(7.0, sq * 0.115)
+    text = name
+    if width(text, size) > room:
+        size = max(6.0, sq * 0.07, size * room / width(text, size))
+        if width(text, size) > room:                              # still too wide: cut it short, with "..."
+            while len(text) > 1 and width(text + "\u2026", size) > room:
+                text = text[:-1].rstrip()
+            text += "\u2026"
+    cr.set_font_size(size)
+    ref = cr.text_extents("Hg")                                   # the height of the letters, whatever the name
+    text_w = cr.text_extents(text).x_advance
+    w, h = text_w + 2 * pad_x, ref.height + 2 * pad_y
+    x1, y0 = x + sq - inset, y + inset
+    x0 = x1 - w
+    radius = h * 0.45
+    edge = max(1.4, sq * 0.022)
+
+    for grow, dy, alpha in ((1.0, max(1.2, sq * 0.03), 0.16), (0.0, max(1.0, sq * 0.02), 0.26)):   # shadow
+        rounded_rect(cr, x0 - grow, y0 + dy - grow, w + 2 * grow, h + 2 * grow, radius + grow)
+        cr.set_source_rgba(0.0, 0.0, 0.0, alpha)
+        cr.fill()
+    rounded_rect(cr, x0, y0, w, h, radius)                        # dark rim, just outside the white edge
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.38)
+    cr.set_line_width(edge + 2.0)
+    cr.stroke()
+    rounded_rect(cr, x0, y0, w, h, radius)                        # the body: lighter at the top, darker below
+    body = cairo.LinearGradient(0, y0, 0, y0 + h)
+    body.add_color_stop_rgb(0.0, *_mix(base, (1.0, 1.0, 1.0), 0.30))
+    body.add_color_stop_rgb(0.5, *base)
+    body.add_color_stop_rgb(1.0, *_mix(base, (0.0, 0.0, 0.0), 0.20))
+    cr.set_source(body)
+    cr.fill_preserve()
+    cr.save()                                                     # a faint gloss on the upper half
+    cr.clip()
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.14)
+    cr.rectangle(x0, y0, w, h / 2.0)
+    cr.fill()
+    cr.restore()
+    rounded_rect(cr, x0, y0, w, h, radius)                        # the white edge
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.96)
+    cr.set_line_width(edge)
+    cr.stroke()
+
+    light_text = relative_luminance(base) < TAG_TEXT_FLIP
+    tx = x0 + pad_x - cr.text_extents(text).x_bearing
+    ty = y0 + h / 2.0 - ref.y_bearing - ref.height / 2.0
+    cr.set_font_size(size)
+    shade = max(0.6, sq * 0.012)
+    cr.set_source_rgba(*((0.0, 0.0, 0.0, 0.42) if light_text else (1.0, 1.0, 1.0, 0.40)))
+    cr.move_to(tx, ty + shade)
+    cr.show_text(text)
+    cr.set_source_rgb(*((1.0, 1.0, 1.0) if light_text else (0.07, 0.07, 0.07)))
+    cr.move_to(tx, ty)
+    cr.show_text(text)
 
 
 def draw_arrow(cr, sq, frm, to, flipped, rgb, alpha=0.8):
@@ -1515,7 +1705,10 @@ def draw_piece(cr, piece, x, y, sq, images=None, alpha=1.0):
 
 
 def draw_board(cr, size, grid, flipped, selected_sq, targets, last_move, notes, best_move, images=None,
-               colours=None):
+               colours=None, move_tag=None):
+    """The board.  move_tag: the MoveTag of the move that was just played (last_move), if it has one: its
+    colour then washes the move's two squares instead of the usual highlight, and its name is written in
+    the corner of the square the piece went to."""
     colours = colours or CLASSIC_COLOURS
     sq = size / 8.0
     cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
@@ -1531,7 +1724,7 @@ def draw_board(cr, size, grid, flipped, selected_sq, targets, last_move, notes, 
             if name == selected_sq:                          # a wash over the square: works on any colours
                 cr.set_source_rgba(*colours["select"])
             elif last_move and name in (last_move[:2], last_move[2:4]):
-                cr.set_source_rgba(*colours["mark"])
+                cr.set_source_rgba(*(tag_wash(move_tag.colour) if move_tag else colours["mark"]))
             if name == selected_sq or (last_move and name in (last_move[:2], last_move[2:4])):
                 cr.rectangle(c * sq, r * sq, sq, sq)
                 cr.fill()
@@ -1577,6 +1770,9 @@ def draw_board(cr, size, grid, flipped, selected_sq, targets, last_move, notes, 
             draw_circle(cr, sq, notes.drag_from, flipped, rgb, 0.5)
         else:
             draw_arrow(cr, sq, notes.drag_from, notes.drag_to, flipped, rgb, 0.55)
+    if move_tag and move_tag.name and last_move and len(last_move) >= 4:      # on top of everything
+        row, col = sq_to_screen(last_move[2:4], flipped)
+        draw_move_tag(cr, sq, col * sq, row * sq, move_tag.name, move_tag.colour)
 
 
 # ---------------------------------------------------------------------------
@@ -1635,14 +1831,23 @@ def draw_swatch(cr, width, height, rgb):
     cr.stroke()
 
 
-def draw_checker(cr, size, light, dark):
-    """Four squares, light and dark like the corner of a board: the board colour preview."""
+def draw_checker(cr, size, light, dark, mark=None, dot=None):
+    """Four squares, light and dark like the corner of a board: the board colour preview.  With `mark` (the
+    highlight, r, g, b, alpha) and `dot` (the marker colour) it also shows those: the highlight on the top
+    left square, a dot and an X (a capture) on the two dark ones."""
     half = size / 2.0
     for row in range(2):
         for col in range(2):
             cr.set_source_rgb(*(light if (row + col) % 2 == 0 else dark))
             cr.rectangle(col * half, row * half, half, half)
             cr.fill()
+    if mark is not None:
+        cr.set_source_rgba(*mark)
+        cr.rectangle(0, 0, half, half)
+        cr.fill()
+    if dot is not None:
+        draw_target_mark(cr, half, 0.5 * half, 1.5 * half, dot, False)
+        draw_target_mark(cr, half, 1.5 * half, 0.5 * half, dot, True)
     rounded_rect(cr, 0.5, 0.5, size - 1, size - 1, 3)
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.45)
     cr.set_line_width(1)
@@ -1658,6 +1863,25 @@ def draw_piece_preview(cr, size, colours, images=None, piece="D"):
     cr.set_line_width(1)
     cr.stroke()
     draw_piece(cr, piece.upper(), 0, 0, size, images)
+
+
+def draw_tag_preview(cr, size, colours, images, tag):
+    """What a tag looks like on the board: one dark square washed in the tag colour, a White Soldier on it
+    and the tag's label in the corner.  `tag` is a MoveTag."""
+    cr.save()
+    rounded_rect(cr, 0.5, 0.5, size - 1, size - 1, 4)
+    cr.clip()
+    cr.set_source_rgb(*colours["dark"])
+    cr.paint()
+    cr.set_source_rgba(*tag_wash(tag.colour))
+    cr.paint()
+    draw_piece(cr, "P", 0, 0, size, images)
+    draw_move_tag(cr, size, 0, 0, tag.name, tag.colour)
+    cr.restore()
+    rounded_rect(cr, 0.5, 0.5, size - 1, size - 1, 4)
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.45)
+    cr.set_line_width(1)
+    cr.stroke()
 
 
 def draw_sv_square(cr, width, height, hue, sat, val):
@@ -2190,9 +2414,11 @@ class DragonangaWindow(Gtk.Window):
         self.board_scheme = self.prefs["board_scheme"]
         self.custom_light = self.prefs["custom_light"]    # '#RRGGBB' or None (not chosen yet)
         self.custom_dark = self.prefs["custom_dark"]
+        self.custom_highlight = self.prefs["custom_highlight"]   # '#RRGGBB' or None (the default look)
+        self.custom_marker = self.prefs["custom_marker"]
         self.lines_position = self.prefs["lines_position"]
         self.high_contrast = self.prefs["high_contrast_coords"]
-        self.board_colours = board_colours(self.board_scheme, self.custom_light, self.custom_dark, self.high_contrast)
+        self.board_colours = self.make_board_colours()
         self.align_x = self.prefs["board_align_x"]        # where the board sits in the blank space beside it
         self.align_y = self.prefs["board_align_y"]        # ... and below it
         self.confirm_new_game = self.prefs["confirm_new_game"]   # New Game asks first (until "Do not ask again")
@@ -2200,6 +2426,7 @@ class DragonangaWindow(Gtk.Window):
         self.move_menu = None                  # the right-click menu of the move list while it is open
         self.grip_hover = None                 # 'x' / 'y' while the pointer is over a grip
         self.grip_drag = None                  # (which, pointer start, alignment at the start) while dragging
+        self.piece_drag = None                 # a piece being moved with the mouse (see begin_piece_drag)
         self.eval_layout_pending = False
         self.paused = False                    # Pause button: never saved, every start is un-paused
         self.pause_note = ""                   # extra words for the status line while paused
@@ -2226,6 +2453,7 @@ class DragonangaWindow(Gtk.Window):
         self.tree = GameTree(None)             # every move played, with its variations
         self.current = self.tree.root          # the position on the board
         self.move_spans = []                   # (start offset, end offset, node id) in the move list text
+        self.tag_styles = set()                # names of the move list text styles made for tag colours
         self.side_delta = 0                    # how much the window grew when the move list was shown
         self.fen = ""
         self.legal_moves = []
@@ -2546,6 +2774,8 @@ class DragonangaWindow(Gtk.Window):
         pos, current_span = 0, None
         for seg in layout_move_list(self.tree):
             names = [seg.style] if seg.style in ("num", "paren") else []
+            if seg.node is not None and seg.node.tag is not None and seg.node is not self.current:
+                names.append(self.tag_style(buf, seg.node.tag.colour))     # (the move on the board stays yellow)
             if seg.level:
                 names.append(f"indent{min(seg.level, MAX_INDENT)}")
             buf.insert_with_tags_by_name(buf.get_end_iter(), seg.text, *names)
@@ -2586,14 +2816,17 @@ class DragonangaWindow(Gtk.Window):
         return False
 
     def on_move_list_press(self, view, event):
-        """Right click on a move: a small menu with "Delete Moves".  Anywhere else the text box keeps its
-        own menu (Copy / Select All)."""
+        """Right click on a move: a small menu with "Tag Move" and "Delete Moves".  Anywhere else the text
+        box keeps its own menu (Copy / Select All)."""
         if event.button != 3:
             return False
         node = self.node_at_event(view, event)
         if node is None:
             return False
         menu = Gtk.Menu()
+        tag_item = Gtk.MenuItem(label="Tag Move")
+        tag_item.connect("activate", lambda _item: self.tag_move(node))
+        menu.append(tag_item)
         item = Gtk.MenuItem(label="Delete Moves")
         item.connect("activate", lambda _item: self.delete_moves(node))
         menu.append(item)
@@ -2605,6 +2838,56 @@ class DragonangaWindow(Gtk.Window):
         except AttributeError:                  # GTK older than 3.22
             menu.popup(None, None, None, None, event.button, event.time)
         return True
+
+    def tag_move(self, node):
+        """"Tag Move": ask for a name and a colour (or to remove the tag) and put it on `node`.  Returns True
+        if the move's tag changed.  The tag is saved with the game at once."""
+        if node is None or node.parent is None or self.tree.nodes.get(node.id) is not node:
+            return False
+        dialog = MoveTagDialog(self, move_label(self.tree, node), node.tag, self.board_colours, self.piece_images)
+        answer = dialog.ask()
+        if answer is None or self.tree.nodes.get(node.id) is not node:
+            return False
+        kind, tag = answer
+        new = None
+        if kind == "save":
+            rgb = parse_hex_colour(tag.colour)
+            if rgb is None:
+                return False
+            new = MoveTag(clean_tag_name(tag.name), to_hex(rgb))     # whatever the dialog says, a tag is always tidy
+        if new == node.tag:
+            return False
+        node.tag = new
+        self.restyle_move(node)
+        self.area.queue_draw()                  # the board shows the tag of the move that is on it
+        self.autosave_game()
+        return True
+
+    def tag_style(self, buf, colour):
+        """Name of the move list's text style for a tag colour (made the first time it is needed)."""
+        name = "tag" + colour.lstrip("#").upper()
+        if name not in self.tag_styles:
+            fore = "#FFFFFF" if relative_luminance(hex_to_unit(colour)) < TAG_TEXT_FLIP else "#111111"
+            buf.create_tag(name, background=colour, foreground=fore)
+            self.tag_styles.add(name)
+        return name
+
+    def restyle_move(self, node):
+        """Show the node's current tag colour in the move list (no rebuild: the list keeps its place).  The
+        move on the board stays yellow, whatever its tag."""
+        if not self.move_chk.get_active():
+            return
+        for start, end, node_id in self.move_spans:
+            if node_id == node.id:
+                break
+        else:
+            return
+        buf = self.move_view.get_buffer()
+        first, last = buf.get_iter_at_offset(start), buf.get_iter_at_offset(end)
+        for name in self.tag_styles:
+            buf.remove_tag_by_name(name, first, last)
+        if node.tag is not None and node is not self.current:
+            buf.apply_tag_by_name(self.tag_style(buf, node.tag.colour), first, last)
 
     def confirm_delete_moves(self, node, board_moves_back):
         """The warning before moves are deleted.  True = go ahead.  Cancel is the default button, so a
@@ -2683,8 +2966,24 @@ class DragonangaWindow(Gtk.Window):
     def current_scheme_hexes(self):
         return scheme_hexes(self.board_scheme, self.custom_light, self.custom_dark)
 
+    def custom_colour_hex(self, which):
+        """The colour of one part of the Custom board as '#RRGGBB' - for the highlight and the marker
+        that is the default look's colour until another one is chosen."""
+        light_hex, dark_hex = self.current_scheme_hexes()
+        if which == "light":
+            return light_hex
+        if which == "dark":
+            return dark_hex
+        if which == "highlight":
+            return self.custom_highlight or HIGHLIGHT_DEFAULT_HEX
+        return self.custom_marker or default_marker_hex(dark_hex)
+
+    def make_board_colours(self):
+        return board_colours(self.board_scheme, self.custom_light, self.custom_dark, self.high_contrast,
+                             self.custom_highlight, self.custom_marker)
+
     def update_board_colours(self):
-        self.board_colours = board_colours(self.board_scheme, self.custom_light, self.custom_dark, self.high_contrast)
+        self.board_colours = self.make_board_colours()
         self.area.queue_draw()
         self.refresh_visual_window()
 
@@ -2706,15 +3005,22 @@ class DragonangaWindow(Gtk.Window):
         self.save_prefs()
 
     def set_custom_colour(self, which, hex_colour, commit=True):
-        """Set the Custom board's 'light' or 'dark' square colour.  commit=False only shows it (while the
-        colour picker is still open); the colour is saved when it is set again with commit=True."""
-        rgb = parse_hex_colour(hex_colour)
-        if rgb is None or which not in ("light", "dark"):
+        """Set one colour of the Custom board: 'light' / 'dark' squares, the 'highlight' (last move and
+        selected square) or the 'marker' (legal-move dots).  hex_colour None puts the highlight or the
+        marker back to its default look.  commit=False only shows the colour (while the colour picker
+        is still open); it is saved when it is set again with commit=True."""
+        if which not in ("light", "dark", "highlight", "marker"):
             return
-        if which == "light":
-            self.custom_light = to_hex(rgb)
+        if hex_colour is None:
+            if which in ("light", "dark"):
+                return                           # the squares always have a colour
+            rgb = None
         else:
-            self.custom_dark = to_hex(rgb)
+            rgb = parse_hex_colour(hex_colour)
+            if rgb is None:
+                return
+        value = to_hex(rgb) if rgb else None
+        setattr(self, "custom_" + which, value)
         self.update_board_colours()
         if commit:
             self.save_prefs()
@@ -2911,6 +3217,8 @@ class DragonangaWindow(Gtk.Window):
             "board_scheme": self.board_scheme,
             "custom_light": self.custom_light,
             "custom_dark": self.custom_dark,
+            "custom_highlight": self.custom_highlight,
+            "custom_marker": self.custom_marker,
             "lines_position": self.lines_position,
             "theme": self.theme_name,
             "high_contrast_coords": self.high_contrast,
@@ -3789,11 +4097,19 @@ class DragonangaWindow(Gtk.Window):
             if self.notes.clear():
                 self.area.queue_draw()
             self.handle_left_click(sq)
+            if sq is not None and self.selected_sq == sq:        # a piece that can move is selected: it may be
+                self.begin_piece_drag(sq, event)                  # picked up too (click, click still works)
         return True
 
     def on_motion(self, widget, event):
         if self.grip_drag is not None:
             self.drag_grip(event)
+            return True
+        if self.live_drag() is not None:
+            if event.state & Gdk.ModifierType.BUTTON1_MASK:
+                self.move_piece_drag(event)
+            else:                                             # the button was let go somewhere we did not see
+                self.end_piece_drag()
             return True
         self.update_grip_hover(hit_grip(self.grips(), event.x, event.y))
         if self.notes.drag_from is not None:
@@ -3807,26 +4123,37 @@ class DragonangaWindow(Gtk.Window):
         if event.button == 1 and self.grip_drag is not None:
             self.end_grip_drag()
             return True
+        if event.button == 1 and self.piece_drag is not None:
+            self.drop_piece(event)
+            return True
         if event.button == 3 and self.notes.drag_from is not None:
             self.notes.finish(self.event_to_sq(event.x, event.y))
             self.area.queue_draw()
         return True
+
+    def move_to(self, start, target):
+        """Play the move from square `start` to square `target` if it is legal (asking which piece when it
+        is a promotion).  Returns "played", "cancelled" (the promotion window was closed: nothing is played
+        and the piece stays selected) or "illegal" (no such move)."""
+        matching = [m for m in self.legal_moves if m.startswith(start + target)]
+        if not matching:
+            return "illegal"
+        chosen_move = matching[0]
+        if len(matching) > 1:
+            chosen_move = self.ask_promotion(matching)
+            if chosen_move is None:
+                self.area.queue_draw()
+                return "cancelled"
+        self.selected_sq = None
+        self.make_move(chosen_move)
+        return "played"
 
     def handle_left_click(self, clicked):
         if clicked is None or self.thinking or not self.is_human_turn() or not self.legal_moves:
             return
 
         if self.selected_sq:
-            matching = [m for m in self.legal_moves if m.startswith(self.selected_sq + clicked)]
-            if matching:
-                chosen_move = matching[0]
-                if len(matching) > 1:
-                    chosen_move = self.ask_promotion(matching)
-                    if chosen_move is None:          # the promotion window was closed: nothing is played, and the
-                        self.area.queue_draw()       # piece stays selected, as before the click
-                        return
-                self.selected_sq = None
-                self.make_move(chosen_move)
+            if self.move_to(self.selected_sq, clicked) != "illegal":
                 return
 
         # Select piece if it has legal moves starting from this square
@@ -3835,6 +4162,83 @@ class DragonangaWindow(Gtk.Window):
         else:
             self.selected_sq = None
         self.area.queue_draw()
+
+    # ----- moving a piece with the mouse (hold the button, move, let go) -----------------------------------------
+    # Clicking a piece and then its target works as always.  A piece that is selected can also be taken with
+    # the button held: it follows the pointer (its own square is empty meanwhile) and is played where it is
+    # dropped if that is a legal move.  Dropped anywhere else - off the board, on its own square, on a square
+    # it cannot go to - it goes back and stays selected.
+    def begin_piece_drag(self, sq, event):
+        """The button went down on the selected piece `sq`: it is picked up once the pointer has moved a little
+        (a plain click only selects, as it always did)."""
+        if self.thinking or not self.is_human_turn() or not self.legal_moves:
+            return
+        piece = grid_piece(self.parse_fen_grid(), sq)
+        if not piece:
+            return
+        self.piece_drag = {"from": sq, "piece": piece, "node": self.current, "start": (event.x, event.y),
+                           "x": event.x, "y": event.y, "active": False}
+
+    def live_drag(self, clear=True):
+        """The piece drag in progress, or None.  A drag does not outlive its position: if the game moved on
+        (Undo, a click in the move list, the engine playing ...) it is dropped."""
+        drag = self.piece_drag
+        if drag is not None and (drag["node"] is not self.current or self.thinking or not self.legal_moves):
+            if clear:
+                self.end_piece_drag()
+            return None
+        return drag
+
+    def piece_drag_box(self):
+        """The rectangle (x, y, w, h) the lifted piece covers on the screen, with a little spare."""
+        drag = self.piece_drag
+        half = self.board_box()[0] / 16.0 + 3
+        return (int(drag["x"] - half), int(drag["y"] - half), int(2 * half) + 2, int(2 * half) + 2)
+
+    def set_grab_cursor(self, grabbing):
+        try:
+            win = self.area.get_window()
+            if win is not None:
+                win.set_cursor(Gdk.Cursor.new_from_name(win.get_display(), "grabbing") if grabbing else None)
+        except Exception:
+            pass                                          # a missing cursor is only cosmetic
+
+    def move_piece_drag(self, event):
+        drag = self.piece_drag
+        if not drag["active"]:
+            if math.hypot(event.x - drag["start"][0], event.y - drag["start"][1]) < DRAG_START_PIXELS:
+                return
+            drag["active"] = True                         # picked up: its square empties
+            drag["x"], drag["y"] = event.x, event.y
+            self.set_grab_cursor(True)
+            self.area.queue_draw()
+            return
+        old = self.piece_drag_box()
+        drag["x"], drag["y"] = event.x, event.y
+        new = self.piece_drag_box()                       # only the old and the new place need drawing again
+        left, top = min(old[0], new[0]), min(old[1], new[1])
+        right, bottom = max(old[0] + old[2], new[0] + new[2]), max(old[1] + old[3], new[1] + new[3])
+        self.area.queue_draw_area(left, top, right - left, bottom - top)
+
+    def end_piece_drag(self):
+        """Forget the drag: the piece is back on its square."""
+        if self.piece_drag is not None:
+            was_lifted = self.piece_drag["active"]
+            self.piece_drag = None
+            if was_lifted:
+                self.set_grab_cursor(False)
+                self.area.queue_draw()
+
+    def drop_piece(self, event):
+        """The button went up: play the move if the piece was let go on a square it can move to."""
+        drag = self.live_drag()
+        self.end_piece_drag()
+        if drag is None or not drag["active"]:
+            return                                        # a click without a move of the mouse: nothing to do
+        target = self.event_to_sq(event.x, event.y)
+        if target is None or target == drag["from"]:
+            return
+        self.move_to(drag["from"], target)                # illegal / cancelled: it stays where it was, selected
 
     def ask_promotion(self, matching_moves):
         dialog = Gtk.Dialog(title="Promote Piece", transient_for=self, flags=0)
@@ -3868,20 +4272,30 @@ class DragonangaWindow(Gtk.Window):
                 if m.startswith(self.selected_sq):
                     targets.add(m[2:4])
 
+        grid = self.parse_fen_grid()
+        drag = self.live_drag(clear=False)
+        lifted = None
+        if drag is not None and drag["active"]:               # the piece in the hand: its square is empty
+            row, col = sq_to_screen(drag["from"], False)      # (the same numbers index the FEN grid)
+            lifted, grid[row][col] = grid[row][col], None
         cr.save()
         cr.translate(left, top)
         draw_board(
-            cr, size, self.parse_fen_grid(), self.flipped, self.selected_sq, targets,
+            cr, size, grid, self.flipped, self.selected_sq, targets,
             self.last_move, self.notes,
             self.best_move if self.best_chk.get_active() and self.legal_moves and self.is_human_turn() else None,
             self.piece_images,
             self.board_colours,
+            self.current.tag if self.last_move and self.current.move == self.last_move else None,
         )
         cr.restore()
         for which, rect in self.grips().items():              # the alignment grips, only when there is room
             if rect:
                 active = self.grip_hover == which or (self.grip_drag is not None and self.grip_drag[0] == which)
                 draw_grip(cr, rect, which == "x", GRIP_ACTIVE if active else GRIP_COLOUR)
+        if lifted:                                            # above everything, under the pointer
+            sq = size / 8.0
+            draw_piece(cr, lifted, drag["x"] - sq / 2.0, drag["y"] - sq / 2.0, sq, self.piece_images)
 
 
 # ---------------------------------------------------------------------------
@@ -4149,6 +4563,129 @@ class ColourPickerDialog(Gtk.Dialog):
         return result
 
 
+class MoveTagDialog(Gtk.Dialog):
+    """"Tag Move": a name and a colour for one move of the game, with a picture of how it will look on the
+    board.  ask() returns ("save", MoveTag), ("remove", None) (only offered when the move already has a tag)
+    or None when the window is cancelled."""
+    REMOVE = 1000                                    # the response of the Remove Tag button
+    PREVIEW = 120
+
+    def __init__(self, parent, move_text, tag, colours, images):
+        super().__init__(title="Tag Move", transient_for=parent, flags=0)
+        watch_titlebar(self)
+        self.colours, self.images = colours, images
+        self.colour_hex = tag.colour if tag else DEFAULT_TAG_COLOUR
+        self.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        if tag is not None:
+            self.add_button("Remove Tag", self.REMOVE)
+        self.add_button("Save", Gtk.ResponseType.OK)
+        self.set_default_response(Gtk.ResponseType.OK)
+
+        box = self.get_content_area()
+        box.set_spacing(10)
+        box.set_border_width(12)
+        title_label = Gtk.Label(label=f"Tag for {move_text}")
+        title_label.set_xalign(0)
+        box.pack_start(title_label, False, False, 0)
+
+        main = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
+        box.pack_start(main, True, True, 0)
+        fields = Gtk.Grid()
+        fields.set_column_spacing(10)
+        fields.set_row_spacing(12)
+        main.pack_start(fields, True, True, 0)
+
+        name_label = Gtk.Label(label="Name:")
+        name_label.set_xalign(0)
+        self.name_entry = Gtk.Entry()
+        self.name_entry.set_max_length(MAX_TAG_NAME)
+        self.name_entry.set_width_chars(MAX_TAG_NAME)
+        self.name_entry.set_placeholder_text("e.g. Brilliant!!")
+        self.name_entry.set_activates_default(True)
+        self.name_entry.set_text(tag.name if tag else "")
+        self.name_entry.connect("changed", lambda _e: self.preview.queue_draw())
+        fields.attach(name_label, 0, 0, 1, 1)
+        fields.attach(self.name_entry, 1, 0, 1, 1)
+
+        colour_label = Gtk.Label(label="Color:")
+        colour_label.set_xalign(0)
+        colour_label.set_valign(Gtk.Align.START)
+        fields.attach(colour_label, 0, 1, 1, 1)
+        swatches = Gtk.Grid()
+        swatches.set_column_spacing(6)
+        swatches.set_row_spacing(6)
+        self.swatches = {}                           # preset hex -> its drawing area
+        for i, (name, hex_colour) in enumerate(TAG_COLOURS):
+            button = Gtk.Button()
+            area = Gtk.DrawingArea()
+            area.set_size_request(26, 22)
+            area.connect("draw", lambda w, cr, h=hex_colour: self.on_draw_swatch(w, cr, h))
+            button.add(area)
+            button.set_tooltip_text(name)
+            button.connect("clicked", lambda _b, h=hex_colour: self.set_colour(h))
+            swatches.attach(button, i % 4, i // 4, 1, 1)
+            self.swatches[hex_colour] = area
+        other = Gtk.Button(label="Other...")
+        other.set_tooltip_text("Choose any colour")
+        other.connect("clicked", lambda _b: self.pick_other())
+        swatches.attach(other, 0, 2, 4, 1)
+        fields.attach(swatches, 1, 1, 1, 1)
+
+        self.preview = Gtk.DrawingArea()
+        self.preview.set_size_request(self.PREVIEW, self.PREVIEW)
+        self.preview.set_valign(Gtk.Align.START)
+        self.preview.connect("draw", self.on_draw_preview)
+        main.pack_start(self.preview, False, False, 0)
+
+    # ----- what has been entered ------------------------------------------------------------------------
+    def tag(self):
+        return MoveTag(clean_tag_name(self.name_entry.get_text()), self.colour_hex)
+
+    def set_colour(self, hex_colour):
+        rgb = parse_hex_colour(hex_colour)
+        if rgb is None:
+            return
+        self.colour_hex = to_hex(rgb)
+        self.preview.queue_draw()
+        for area in self.swatches.values():
+            area.queue_draw()
+
+    def pick_other(self):
+        """The full colour picker; the preview follows it, and Cancel there puts the old colour back."""
+        old = self.colour_hex
+        picker = ColourPickerDialog(self, "Tag color", old, on_change=self.set_colour)
+        self.set_colour(picker.choose() or old)
+
+    # ----- drawing ------------------------------------------------------------------------------------------
+    def on_draw_swatch(self, widget, cr, hex_colour):
+        alloc = widget.get_allocation()
+        draw_swatch(cr, alloc.width, alloc.height, hex_to_unit(hex_colour))
+        if hex_colour == self.colour_hex:            # the chosen one: a ring round it
+            rounded_rect(cr, 2.5, 2.5, alloc.width - 5, alloc.height - 5, 3)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95)
+            cr.set_line_width(2)
+            cr.stroke_preserve()
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.55)
+            cr.set_line_width(0.8)
+            cr.stroke()
+        return False
+
+    def on_draw_preview(self, widget, cr):
+        draw_tag_preview(cr, self.PREVIEW, self.colours, self.images, self.tag())
+        return False
+
+    def ask(self):
+        self.show_all()
+        response = self.run()
+        answer = None
+        if response == Gtk.ResponseType.OK:
+            answer = ("save", self.tag())
+        elif response == self.REMOVE:
+            answer = ("remove", None)
+        self.destroy()
+        return answer
+
+
 class VisualSettingsWindow(Gtk.Window):
     """Pieces, board colours, where the engine lines go, and Light / Dark mode.  Every choice is applied
     at once (the main window is behind it, so you can watch), and remembered."""
@@ -4202,16 +4739,36 @@ class VisualSettingsWindow(Gtk.Window):
         self.board_preview = self.preview_area(self.on_draw_checker)
         grid.attach(self.board_preview, 2, 1, 1, 1)
 
+        # Custom board only: the colour of the highlight (last move, selected square) and of the marker (dots)
+        self.colour_rows = {}                    # which -> (caption, box, swatch button, reset button)
+        for row, (which, text, tip) in enumerate((
+                ("highlight", "Highlight color:", "Highlight: the last move and the selected square"),
+                ("marker", "Marker color:", "Marker: the dots (and X) that show where a piece can go"))):
+            caption = self.caption(text)
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            button, area = self.make_swatch(which, tip + " - click to choose a colour")
+            reset = Gtk.Button(label="Reset")
+            reset.set_tooltip_text("Back to the default colour")
+            reset.connect("clicked", lambda _b, w=which: self.reset_colour(w))
+            for widget in (caption, box, reset):
+                widget.set_no_show_all(True)
+            box.pack_start(button, False, False, 0)
+            box.pack_start(reset, False, False, 0)
+            grid.attach(caption, 0, 2 + row, 1, 1)
+            grid.attach(box, 1, 2 + row, 1, 1)
+            self.colour_rows[which] = (caption, box, button, reset)
+            self.swatch_areas[which] = area
+
         # Coordinates (a-h, 1-8): by default they follow the board colours; this forces black / white
         self.contrast_chk = Gtk.CheckButton(label="High contrast coordinates")
         self.contrast_chk.set_tooltip_text("Always write the a-h and 1-8 coordinates in black or white,\n"
                                            "whichever is easier to read on each square")
         self.contrast_chk.set_active(app.high_contrast)
         self.contrast_chk.connect("toggled", self.on_contrast_toggled)
-        grid.attach(self.contrast_chk, 1, 2, 2, 1)
+        grid.attach(self.contrast_chk, 1, 4, 2, 1)
 
         # Engine lines: Top or Bottom
-        grid.attach(self.caption("Engine lines:"), 0, 3, 1, 1)
+        grid.attach(self.caption("Engine lines:"), 0, 5, 1, 1)
         lines_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
         self.radio_top = Gtk.RadioButton.new_with_label_from_widget(None, "Top")
         self.radio_bottom = Gtk.RadioButton.new_with_label_from_widget(self.radio_top, "Bottom")
@@ -4222,22 +4779,22 @@ class VisualSettingsWindow(Gtk.Window):
         self.radio_bottom.connect("toggled", lambda b: self.on_lines_position(b, "bottom"))
         lines_box.pack_start(self.radio_top, False, False, 0)
         lines_box.pack_start(self.radio_bottom, False, False, 0)
-        grid.attach(lines_box, 1, 3, 2, 1)
+        grid.attach(lines_box, 1, 5, 2, 1)
 
         # Light / Dark
-        grid.attach(self.caption("Appearance:"), 0, 4, 1, 1)
+        grid.attach(self.caption("Appearance:"), 0, 6, 1, 1)
         mode_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         self.switch = ThemeSwitch(app.theme_name == "light", self.on_switch)
         self.switch.widget.set_valign(Gtk.Align.CENTER)
         self.mode_label = Gtk.Label(label=self.mode_text())
         mode_box.pack_start(self.switch.widget, False, False, 0)
         mode_box.pack_start(self.mode_label, False, False, 0)
-        grid.attach(mode_box, 1, 4, 2, 1)
+        grid.attach(mode_box, 1, 6, 2, 1)
 
         close = Gtk.Button(label="Close")
         close.set_halign(Gtk.Align.END)
         close.connect("clicked", lambda _b: self.destroy())
-        grid.attach(close, 0, 5, 3, 1)
+        grid.attach(close, 0, 7, 3, 1)
 
     # ----- small builders ---------------------------------------------------------------------------
     @staticmethod
@@ -4274,11 +4831,22 @@ class VisualSettingsWindow(Gtk.Window):
         self.update_swatches()
 
     def update_swatches(self):
+        custom = self.app.board_scheme == CUSTOM
         for button in self.swatch_buttons.values():
-            if self.app.board_scheme == CUSTOM:
+            if custom:
                 button.show()
             else:
                 button.hide()
+        for which, (caption, box, button, reset) in self.colour_rows.items():
+            for widget in (caption, box, button):
+                if custom:
+                    widget.show()
+                else:
+                    widget.hide()
+            if custom and getattr(self.app, "custom_" + which) is not None:
+                reset.show()                      # there is something to go back from
+            else:
+                reset.hide()
 
     def refresh_previews(self):
         """The main window changed something: redraw the pictures and make the controls agree."""
@@ -4305,13 +4873,14 @@ class VisualSettingsWindow(Gtk.Window):
 
     def on_draw_checker(self, widget, cr):
         colours = self.app.board_colours
-        draw_checker(cr, self.PREVIEW, colours["light"], colours["dark"])
+        custom = self.app.board_scheme == CUSTOM          # the highlight and marker only have a say on Custom
+        draw_checker(cr, self.PREVIEW, colours["light"], colours["dark"],
+                     colours["mark"] if custom else None, colours["dot"] if custom else None)
         return False
 
     def on_draw_swatch(self, widget, cr, which):
-        light_hex, dark_hex = self.app.current_scheme_hexes()
         alloc = widget.get_allocation()
-        draw_swatch(cr, alloc.width, alloc.height, hex_to_unit(light_hex if which == "light" else dark_hex))
+        draw_swatch(cr, alloc.width, alloc.height, hex_to_unit(self.app.custom_colour_hex(which)))
         return False
 
     # ----- the controls ----------------------------------------------------------------------------
@@ -4338,16 +4907,31 @@ class VisualSettingsWindow(Gtk.Window):
         self.app.set_theme("light" if light else "dark")
         self.mode_label.set_text(self.mode_text())
 
+    PICKER_TITLES = {"light": "Light squares", "dark": "Dark squares",
+                     "highlight": "Highlight color", "marker": "Marker color"}
+
     def pick_colour(self, which):
-        """Open the colour picker for the light or dark squares of the Custom board."""
+        """Open the colour picker for one colour of the Custom board: the light or dark squares, the
+        highlight or the marker."""
         app = self.app
-        light_hex, dark_hex = app.current_scheme_hexes()
-        old = light_hex if which == "light" else dark_hex
+        old = app.custom_colour_hex(which)       # what is on the board now (the default look counts as a colour)
+        stored = getattr(app, "custom_" + which)  # None = the default look (only the highlight / marker can be)
         picker = ColourPickerDialog(
-            self, "Light squares" if which == "light" else "Dark squares", old,
+            self, self.PICKER_TITLES[which], old,
             on_change=lambda hex_colour: app.set_custom_colour(which, hex_colour, commit=False))
         chosen = picker.choose()                 # the board followed the picker; Cancel puts the old colour back
-        app.set_custom_colour(which, chosen or old, commit=bool(chosen))
+        if chosen and stored is None and which in ("highlight", "marker") and chosen == old:
+            chosen = None                        # the default colour picked again: nothing was changed
+        if chosen:
+            app.set_custom_colour(which, chosen)
+        else:
+            app.set_custom_colour(which, stored if which in ("highlight", "marker") else old, commit=False)
+        self.update_swatches()
+
+    def reset_colour(self, which):
+        """The Reset button beside the highlight / marker colour: back to the default look."""
+        self.app.set_custom_colour(which, None)
+        self.update_swatches()
 
     def on_key(self, widget, event):
         if event.keyval == Gdk.KEY_Escape:
